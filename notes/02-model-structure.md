@@ -354,3 +354,127 @@ MiniMind 的核心结构是一个小型 decoder-only Transformer。`MiniMindConf
 2. Q/K RMSNorm 对训练稳定性的具体影响。
 3. Flash Attention 和手写 Attention 在显存使用上的差异。
 4. KV Cache 在批量推理和流式生成时的具体组织方式。
+
+## 8. Day 2 实验结果与分析
+
+### 8.1 Attention shape 调试结果
+
+运行命令：
+
+```bash
+python scripts/study/debug_attention_shapes.py
+```
+
+输出：
+
+```text
+hidden_states: torch.Size([2, 5, 256])
+hidden_size: 256
+num_attention_heads: 8
+num_key_value_heads: 4
+head_dim: 32
+cos: torch.Size([5, 32])
+sin: torch.Size([5, 32])
+attention output: torch.Size([2, 5, 256])
+key cache: torch.Size([2, 5, 4, 32])
+value cache: torch.Size([2, 5, 4, 32])
+```
+
+#### 结果说明
+
+`hidden_states: [2, 5, 256]` 表示本次输入有 2 条样本，每条样本 5 个 token，每个 token 的 hidden state 维度是 256。
+
+`num_attention_heads=8` 且 `head_dim=32`，说明 Q 被拆成 8 个 attention head，每个 head 维度是 32，并且满足：
+
+```text
+hidden_size = num_attention_heads * head_dim = 8 * 32 = 256
+```
+
+`num_key_value_heads=4` 表示 K/V 只有 4 个 head，而不是 8 个 head。因此当前 Attention 使用的是 GQA。每个 K/V head 会被 2 个 Q head 共享：
+
+```text
+n_rep = num_attention_heads / num_key_value_heads = 8 / 4 = 2
+```
+
+`cos` 和 `sin` 的 shape 是 `[5, 32]`，表示 RoPE 为当前 5 个位置、每个 head 的 32 个维度提供旋转参数。RoPE 作用在 Q/K 上，shape 与 `seq_len` 和 `head_dim` 对齐。
+
+`attention output: [2, 5, 256]` 表示 Attention 模块输出回到了输入的 hidden size。这个结果很重要，因为 Attention 输出后还要参与残差连接：
+
+```text
+x = x + Attention(RMSNorm(x))
+```
+
+残差连接要求输入输出 shape 一致，所以 Attention 最终必须回到 `[batch, seq_len, hidden_size]`。
+
+`key cache` 和 `value cache` 的 shape 是 `[2, 5, 4, 32]`，表示缓存中保存的是未经过 `repeat_kv` 扩展前的 K/V。这样做可以节省推理显存，因为只缓存 4 个 K/V head，而不是 8 个 expanded K/V head。
+
+#### 这个实验代表什么
+
+这个实验验证了 MiniMind Attention 的核心 shape 流程：
+
+```text
+输入 hidden_states: [B, T, H]
+Q heads:           [B, T, QH, D]
+KV cache:          [B, T, KVH, D]
+输出:              [B, T, H]
+```
+
+它说明 GQA 并不会改变最终输出维度，只是在 K/V 的内部表示和缓存上减少 head 数量，从而降低推理阶段的 KV Cache 成本。
+
+### 8.2 参数量统计结果
+
+运行命令：
+
+```bash
+python scripts/study/count_model_params.py
+```
+
+输出：
+
+```text
+{'hidden_size': 256, 'num_hidden_layers': 4, 'num_attention_heads': 4, 'num_key_value_heads': 2} params: 4.98M
+{'hidden_size': 512, 'num_hidden_layers': 8, 'num_attention_heads': 8, 'num_key_value_heads': 4} params: 30.03M
+{'hidden_size': 768, 'num_hidden_layers': 8, 'num_attention_heads': 12, 'num_key_value_heads': 4} params: 62.34M
+```
+
+整理成表：
+
+| hidden_size | layers | attention_heads | kv_heads | 参数量 |
+|---:|---:|---:|---:|---:|
+| 256 | 4 | 4 | 2 | 4.98M |
+| 512 | 8 | 8 | 4 | 30.03M |
+| 768 | 8 | 12 | 4 | 62.34M |
+
+#### 结果说明
+
+从 `hidden_size=256`、4 层到 `hidden_size=512`、8 层，参数量从 4.98M 增加到 30.03M，约增加 6 倍。这不是线性增长，因为模型参数量主要来自线性层，而线性层参数通常近似和 `hidden_size^2` 成正比。
+
+从 `hidden_size=512`、8 层到 `hidden_size=768`、8 层，层数不变，但参数量从 30.03M 增加到 62.34M，约增加 2.08 倍。原因是 `hidden_size` 从 512 到 768 增加了 1.5 倍，而许多矩阵参数量近似按平方增长：
+
+```text
+(768 / 512)^2 = 1.5^2 = 2.25
+```
+
+实际增长略低于 2.25 倍，是因为模型中还有 embedding、norm、GQA 的 K/V 投影等并非完全按同一比例增长的部分。
+
+#### 参数主要来自哪里
+
+MiniMind 的参数主要来自：
+
+1. token embedding / lm head。
+2. Attention 中的 `q_proj`、`k_proj`、`v_proj`、`o_proj`。
+3. FFN 中的 `gate_proj`、`up_proj`、`down_proj`。
+4. 少量 RMSNorm 参数。
+
+其中 FFN 和 Attention 的线性层是每层 Transformer Block 的参数主体。RMSNorm 的参数量很小，例如 hidden size 为 768 时，一个 RMSNorm 只有 768 个参数。
+
+#### 这个实验代表什么
+
+这个实验说明，小模型的规模并不是只由层数决定，`hidden_size` 对参数量影响非常大。扩大 hidden size 会显著增加模型容量、训练显存和计算量。MiniMind-3 约 62M 参数，正好处在“足够展示 LLM 结构，但还能低成本训练和调试”的学习规模。
+
+对后续实验的启发：
+
+- 如果只是调试数据和 loss，优先使用 256 hidden size、4 层的小配置。
+- 如果想接近 MiniMind-3 主线结构，可以使用 768 hidden size、8 层配置。
+- 不要一开始就追求更大模型，先用小配置验证训练链路更高效。
+- 参数量变大不一定让输出立刻变好，数据质量、训练阶段和评测方式同样关键。
