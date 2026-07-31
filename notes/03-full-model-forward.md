@@ -450,3 +450,157 @@ input_ids [B, T]
 - 完整 forward 中 `past_key_values` 的每层 cache shape。
 - `outputs.logits` 与 `labels` shift 后的 loss 是否和手动 `cross_entropy` 一致。
 - `ignore_index=-100` 如何让 SFT 只训练 assistant token。
+
+## 7. Day 3 实验结果与分析
+
+### 7.1 完整 forward 实验
+
+运行命令：
+
+```bash
+python scripts/study/debug_full_model_forward.py
+```
+
+输出：
+
+```text
+input_ids: torch.Size([2, 6])
+labels: torch.Size([2, 6])
+loss: 9.076494216918945
+logits: torch.Size([2, 6, 6400])
+num layers cache: 2
+layer0 key cache: torch.Size([2, 6, 2, 64])
+layer0 value cache: torch.Size([2, 6, 2, 64])
+```
+
+#### 结果说明
+
+`input_ids: [2, 6]` 表示输入 batch 中有 2 条样本，每条样本长度为 6 个 token。此时 token 仍然是整数 id，还不是向量。
+
+`labels: [2, 6]` 和 `input_ids` shape 一样，说明这次实验采用了标准 causal LM 训练形式：输入序列本身也作为预测目标，只是在计算 loss 时会进行 shift。
+
+`logits: [2, 6, 6400]` 表示模型在每个 batch、每个位置都输出一个长度为 `vocab_size=6400` 的词表打分。也就是说，每个位置都会预测“下一个 token 可能是谁”。
+
+`loss: 9.076494216918945` 是随机初始化模型在随机 token 上的交叉熵损失。由于脚本没有固定随机种子，重新运行时 loss 可能略有不同；这个值本身不代表模型能力，只说明完整链路可以跑通：
+
+```text
+input_ids → embedding → transformer blocks → final norm → lm_head → logits → loss
+```
+
+`num layers cache: 2` 说明当前配置中 `num_hidden_layers=2`，所以返回了 2 层 KV cache。每一层 Transformer Block 都有自己独立的 K/V 缓存。
+
+`layer0 key cache: [2, 6, 2, 64]` 和 `layer0 value cache: [2, 6, 2, 64]` 的含义是：
+
+```text
+batch_size = 2
+seq_len = 6
+num_key_value_heads = 2
+head_dim = hidden_size / num_attention_heads = 256 / 4 = 64
+```
+
+因此 cache shape 是：
+
+```text
+[B, T, KVH, head_dim] = [2, 6, 2, 64]
+```
+
+这个结果再次验证：MiniMind 的 cache 保存的是未经过 `repeat_kv` 的 K/V，而不是扩展后的 Q heads 数量。这样可以节省推理显存。
+
+#### 这个实验代表什么
+
+这个实验验证了完整 decoder-only 模型的一次 forward：
+
+```text
+input_ids:      [B, T]
+embedding:      [B, T, H]
+blocks:         [B, T, H]
+lm_head:        [B, T, vocab_size]
+loss:           scalar
+past_key_values: 每层一组 K/V cache
+```
+
+它说明 `MiniMindForCausalLM` 已经不仅是 backbone，而是一个可训练的语言模型：只要传入 `labels`，就能计算 causal LM loss。
+
+### 7.2 Causal LM loss shift 实验
+
+运行命令：
+
+```bash
+python scripts/study/debug_causal_lm_loss.py
+```
+
+输出：
+
+```text
+input_ids: tensor([[10, 20, 30, 40, 50]])
+labels: tensor([[10, 20, 30, 40, 50]])
+logits: torch.Size([1, 5, 100])
+shift_logits: torch.Size([1, 4, 100])
+shift_labels: tensor([[20, 30, 40, 50]])
+model loss: 4.526573657989502
+manual loss: 4.526573657989502
+abs diff: 0.0
+```
+
+#### 结果说明
+
+输入序列是：
+
+```text
+[10, 20, 30, 40, 50]
+```
+
+模型输出 `logits: [1, 5, 100]`，表示 batch size 为 1，序列长度为 5，词表大小为 100。每个位置都会输出一个 100 维词表分布。
+
+但是 causal LM 的训练目标不是让位置 `t` 预测自己，而是让位置 `t` 预测下一个 token。因此源码中会 shift：
+
+```python
+x = logits[..., :-1, :]
+y = labels[..., 1:]
+```
+
+对应关系是：
+
+```text
+logits[0] 预测 20
+logits[1] 预测 30
+logits[2] 预测 40
+logits[3] 预测 50
+```
+
+所以实验中的：
+
+```text
+shift_logits: [1, 4, 100]
+shift_labels: [[20, 30, 40, 50]]
+```
+
+这是正确的。最后一个位置的 logits 被丢掉，因为它没有下一个 token 可预测；第一个 label `10` 也不会作为目标，因为没有前一个位置来预测它。
+
+`model loss` 和 `manual loss` 完全相同，`abs diff=0.0`，说明我们手动写的 cross entropy 和 MiniMind 源码里的 loss 计算完全一致。
+
+#### 这个实验代表什么
+
+这个实验验证了 decoder-only causal LM 最核心的训练机制：
+
+```text
+输入一整段 token
+→ 每个位置输出下一个 token 的分布
+→ logits 左移一位或 labels 右移一位
+→ 用 cross entropy 学习 next-token prediction
+```
+
+这也是后续理解预训练和 SFT 的基础：
+
+- 预训练：通常所有有效 token 都参与 next-token loss。
+- SFT：仍然是 next-token loss，但会用 `-100` 或 mask 屏蔽 user/prompt 部分，只训练 assistant 回答。
+- DPO：不再直接只看单条序列的交叉熵，而是比较 chosen/rejected 在 policy 和 reference 下的序列 log probability。
+
+### 7.3 今日实验结论
+
+1. `MiniMindForCausalLM` 的 forward 已经串起完整语言模型链路。
+2. `logits` 的最后一维等于词表大小，代表每个位置对下一个 token 的打分。
+3. `past_key_values` 是按层保存的，每层都有自己的 K/V cache。
+4. MiniMind 的 KV cache shape 是 `[B, T, KV_heads, head_dim]`，这体现了 GQA 的显存节省。
+5. causal LM loss 的 shift 逻辑已验证：`logits[..., :-1, :]` 对应 `labels[..., 1:]`。
+6. 手动 loss 与模型 loss 完全一致，说明我已经理解 MiniMind 中 causal LM loss 的计算方式。
